@@ -17,6 +17,15 @@ A hold protects the closed number range ``[start, end]``.  Numbers in that
 range that have not been recorded yet are reserved: the distinct segment
 numbers required by all active holds (recorded or not) may never exceed the
 configured slot count.
+
+Hold ranges are mirrored into an in-memory :class:`CoverageMap` — merged,
+refcounted intervals plus a running total of covered numbers.  Protection
+checks are a binary search over that map and the committed-slot count is a
+maintained counter, so accepting a hold, releasing one and picking an
+eviction victim never scan the holds table row by row, no matter how many
+teams retain the same footage.  The map is rebuilt from the catalogue on
+open and updated only when a hold transaction commits, so a failed request
+leaves the previously committed coverage untouched.
 """
 
 from __future__ import annotations
@@ -27,10 +36,11 @@ import secrets
 import sqlite3
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator, Optional, Sequence
+from typing import Callable, Iterable, Iterator, Optional, Sequence
 
 from .errors import ApiError
 
@@ -86,35 +96,173 @@ def _hold(row: Sequence) -> Hold:
     return Hold(id=row[0], start=row[1], end=row[2], created_at=row[3])
 
 
-def union_size(ranges: Iterable[tuple[int, int]]) -> int:
-    """Number of distinct integers covered by the closed intervals."""
-    ordered = sorted(ranges)
-    if not ordered:
-        return 0
-    total = 0
-    merged_start, merged_end = ordered[0]
-    for start, end in ordered[1:]:
-        if start <= merged_end + 1:
-            merged_end = max(merged_end, end)
+class CoverageMap:
+    """Merged, refcounted view of every active hold range.
+
+    Keeps a sorted list of disjoint closed intervals ``[start, end, count]``
+    (neighbouring intervals with equal counts are merged) plus a running
+    total of the distinct covered numbers.  Adding or removing one hold
+    touches only the intervals overlapping that hold's range, checking
+    whether a segment is protected is a binary search, and the committed
+    slot count is read off the maintained counter — none of these scan the
+    individual hold records.
+    """
+
+    __slots__ = ("_intervals", "_total")
+
+    def __init__(self) -> None:
+        self._intervals: list[list[int]] = []
+        self._total = 0
+
+    @classmethod
+    def from_ranges(cls, ranges: Iterable[tuple[int, int]]) -> "CoverageMap":
+        """Build a map from raw hold ranges with one sort and one sweep."""
+        events: list[tuple[int, int]] = []
+        for start, end in ranges:
+            events.append((start, 1))
+            events.append((end + 1, -1))
+        events.sort()
+        cov = cls()
+        count = 0
+        run_start: Optional[int] = None
+        index = 0
+        while index < len(events):
+            point = events[index][0]
+            if count > 0 and run_start is not None and point > run_start:
+                cov._append(run_start, point - 1, count)
+            delta = 0
+            while index < len(events) and events[index][0] == point:
+                delta += events[index][1]
+                index += 1
+            count += delta
+            run_start = point
+        return cov
+
+    @property
+    def total(self) -> int:
+        """Distinct segment numbers covered by at least one hold."""
+        return self._total
+
+    def ranges(self) -> list[tuple[int, int]]:
+        """Covered numbers as merged, disjoint, non-adjacent intervals."""
+        merged: list[list[int]] = []
+        for start, end, _count in self._intervals:
+            if merged and start <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        return [(start, end) for start, end in merged]
+
+    def is_covered(self, number: int) -> bool:
+        intervals = self._intervals
+        index = bisect_right(intervals, number, key=lambda iv: iv[0]) - 1
+        return index >= 0 and intervals[index][1] >= number
+
+    def covered_count_in(self, start: int, end: int) -> int:
+        """How many numbers in ``[start, end]`` at least one hold covers."""
+        intervals = self._intervals
+        index = bisect_left(intervals, start, key=lambda iv: iv[1])
+        covered = 0
+        while index < len(intervals) and intervals[index][0] <= end:
+            iv_start, iv_end, _count = intervals[index]
+            covered += min(iv_end, end) - max(iv_start, start) + 1
+            index += 1
+        return covered
+
+    def first_uncovered(self, numbers: Iterable[int]) -> Optional[int]:
+        """First number, in ascending order, that no hold covers."""
+        intervals = self._intervals
+        index = 0
+        for number in numbers:
+            while index < len(intervals) and intervals[index][1] < number:
+                index += 1
+            if index >= len(intervals) or intervals[index][0] > number:
+                return number
+        return None
+
+    def add(self, start: int, end: int) -> None:
+        """Cover ``[start, end]`` by one more hold."""
+        intervals = self._intervals
+        lo = bisect_left(intervals, start, key=lambda iv: iv[1])
+        hi = lo
+        built: list[list[int]] = []
+        cursor = start
+        gained = 0
+        if lo < len(intervals) and intervals[lo][0] < start:
+            built.append([intervals[lo][0], start - 1, intervals[lo][2]])
+        while hi < len(intervals) and intervals[hi][0] <= end:
+            iv_start, iv_end, count = intervals[hi]
+            if cursor < iv_start:
+                built.append([cursor, iv_start - 1, 1])
+                gained += iv_start - cursor
+            built.append([max(cursor, iv_start), min(iv_end, end), count + 1])
+            if iv_end > end:
+                built.append([end + 1, iv_end, count])
+                cursor = iv_end + 1
+                hi += 1
+                break
+            cursor = iv_end + 1
+            hi += 1
+        if cursor <= end:
+            built.append([cursor, end, 1])
+            gained += end - cursor + 1
+        self._splice(lo, hi, built)
+        self._total += gained
+
+    def remove(self, start: int, end: int) -> None:
+        """Stop covering ``[start, end]`` for one hold.
+
+        Only call this for a range that is currently covered; numbers still
+        covered by other holds keep their protection.
+        """
+        intervals = self._intervals
+        lo = bisect_left(intervals, start, key=lambda iv: iv[1])
+        hi = lo
+        built: list[list[int]] = []
+        freed = 0
+        while hi < len(intervals) and intervals[hi][0] <= end:
+            iv_start, iv_end, count = intervals[hi]
+            if iv_start < start:
+                built.append([iv_start, start - 1, count])
+            if count > 1:
+                built.append([max(iv_start, start), min(iv_end, end), count - 1])
+            else:
+                freed += min(iv_end, end) - max(iv_start, start) + 1
+            if iv_end > end:
+                built.append([end + 1, iv_end, count])
+                hi += 1
+                break
+            hi += 1
+        self._splice(lo, hi, built)
+        self._total -= freed
+
+    def _append(self, start: int, end: int, count: int) -> None:
+        if (
+            self._intervals
+            and self._intervals[-1][2] == count
+            and self._intervals[-1][1] + 1 == start
+        ):
+            self._intervals[-1][1] = end
         else:
-            total += merged_end - merged_start + 1
-            merged_start, merged_end = start, end
-    return total + merged_end - merged_start + 1
+            self._intervals.append([start, end, count])
+        self._total += end - start + 1
 
-
-def union_ranges(ranges: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Merge closed intervals into a sorted, disjoint, non-adjacent list."""
-    merged: list[list[int]] = []
-    for start, end in sorted(ranges):
-        if merged and start <= merged[-1][1] + 1:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
-    return [(start, end) for start, end in merged]
-
-
-def _covered(ranges: Sequence[tuple[int, int]], number: int) -> bool:
-    return any(start <= number <= end for start, end in ranges)
+    def _splice(self, lo: int, hi: int, built: list[list[int]]) -> None:
+        """Replace ``_intervals[lo:hi]`` with ``built``, merging neighbours
+        whose counts match so equal-count intervals never touch."""
+        intervals = self._intervals
+        if built:
+            if lo > 0:
+                previous = intervals[lo - 1]
+                if previous[2] == built[0][2] and previous[1] + 1 == built[0][0]:
+                    built[0][0] = previous[0]
+                    lo -= 1
+            if hi < len(intervals):
+                following = intervals[hi]
+                if built[-1][2] == following[2] and built[-1][1] + 1 == following[0]:
+                    built[-1][1] = following[1]
+                    hi += 1
+        intervals[lo:hi] = built
 
 
 class _NumberLocks:
@@ -155,6 +303,9 @@ class Store:
         self._lock = threading.Lock()
         self._number_locks = _NumberLocks()
         self._conn: Optional[sqlite3.Connection] = None
+        # In-memory mirror of the committed hold ranges; only touched while
+        # the store lock is held, so it always matches the holds table.
+        self._coverage = CoverageMap()
 
     # ------------------------------------------------------------------ setup
 
@@ -192,6 +343,12 @@ class Store:
             conn.executescript(_SCHEMA)
         self._conn = conn
         self._reconcile()
+        # Rebuild the coverage mirror from the persisted holds; existing
+        # data volumes need no migration and their holds stay in force.
+        self._coverage = CoverageMap.from_ranges(
+            (row[0], row[1])
+            for row in self._read("SELECT start_number, end_number FROM holds")
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -248,7 +405,16 @@ class Store:
     # ------------------------------------------------------------ transactions
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(
+        self, commit_hooks: Optional[list[Callable[[], None]]] = None
+    ) -> Iterator[sqlite3.Connection]:
+        """Run a mutation under the write lock.
+
+        ``commit_hooks`` are run after a successful COMMIT, still under the
+        lock, so in-memory mirrors of committed state advance atomically
+        with the catalogue.  A body that raises (or a failed COMMIT) rolls
+        back and the hooks never run.
+        """
         assert self._conn is not None, "Store.open() not called"
         with self._lock:
             conn = self._conn
@@ -260,6 +426,9 @@ class Store:
                 raise
             else:
                 conn.execute("COMMIT")
+                if commit_hooks:
+                    for hook in commit_hooks:
+                        hook()
 
     def _read(self, sql: str, params: tuple = ()) -> list:
         assert self._conn is not None, "Store.open() not called"
@@ -372,7 +541,7 @@ class Store:
             for number in range(hold.start, expected_end + 1)
             if number not in present
         ]
-        ranges = union_ranges(self._ranges(conn))
+        ranges = self._coverage.ranges()
         return {
             "id": hold.id,
             "start": hold.start,
@@ -384,22 +553,14 @@ class Store:
             "missing": missing,
             "complete": not missing and len(stored) == hold.size,
             "retained_ranges": ranges,
-            "retained_segments": union_size(ranges),
+            "retained_segments": self._coverage.total,
             "slot_count": self.slot_count,
         }
 
     # ------------------------------------------------------------- hold rules
 
-    @staticmethod
-    def _ranges(conn: sqlite3.Connection) -> list[tuple[int, int]]:
-        return [
-            (row[0], row[1])
-            for row in conn.execute("SELECT start_number, end_number FROM holds")
-        ]
-
-    @staticmethod
     def _validate_hold(
-        conn: sqlite3.Connection, start: int, end: int, slot_count: int
+        self, conn: sqlite3.Connection, start: int, end: int, slot_count: int
     ) -> dict:
         if start < 0:
             raise ApiError(422, "invalid_start", "start must be >= 0")
@@ -456,8 +617,14 @@ class Store:
                 missing=missing[:64],
             )
 
-        ranges = Store._ranges(conn)
-        needed = union_size(ranges + [(start, end)])
+        # Distinct numbers committed after this hold = already covered plus
+        # the part of [start, end] no active hold covers yet.  Both figures
+        # come from the coverage map, not from scanning the hold records.
+        needed = (
+            self._coverage.total
+            + (end - start + 1)
+            - self._coverage.covered_count_in(start, end)
+        )
         if needed > slot_count:
             raise ApiError(
                 409,
@@ -480,7 +647,8 @@ class Store:
         }
 
     def create_hold(self, start: int, end: int) -> tuple[Hold, dict]:
-        with self._transaction() as conn:
+        hooks: list[Callable[[], None]] = [lambda: self._coverage.add(start, end)]
+        with self._transaction(hooks) as conn:
             plan = self._validate_hold(conn, start, end, self.slot_count)
             hold_id = "h_" + secrets.token_urlsafe(9)
             now = time.time()
@@ -492,12 +660,18 @@ class Store:
             return Hold(hold_id, start, end, now), plan
 
     def release_hold(self, hold_id: str) -> None:
-        with self._transaction() as conn:
-            if conn.execute(
-                "SELECT 1 FROM holds WHERE id = ?", (hold_id,)
-            ).fetchone() is None:
+        hooks: list[Callable[[], None]] = []
+        with self._transaction(hooks) as conn:
+            row = conn.execute(
+                "SELECT start_number, end_number FROM holds WHERE id = ?",
+                (hold_id,),
+            ).fetchone()
+            if row is None:
                 raise ApiError(404, "hold_not_found", f"no hold {hold_id!r}")
             conn.execute("DELETE FROM holds WHERE id = ?", (hold_id,))
+            # Only once the DELETE commits does the coverage mirror shrink;
+            # a failed release leaves the old coverage in force.
+            hooks.append(lambda: self._coverage.remove(row[0], row[1]))
 
     # ---------------------------------------------------------------- uploads
 
@@ -653,16 +827,22 @@ class Store:
         assert created is not None
         return IngestOutcome(created, (victim,) if victim else (), duplicate=False)
 
-    @staticmethod
-    def _oldest_unprotected(conn: sqlite3.Connection) -> Optional[Segment]:
-        ranges = Store._ranges(conn)
-        for row in conn.execute(
+    def _oldest_unprotected(self, conn: sqlite3.Connection) -> Optional[Segment]:
+        """Earliest segment no committed hold covers, or None if all are held.
+
+        Runs inside the ingest transaction, so the coverage map reflects
+        exactly the holds committed at this moment.
+        """
+        rows = conn.execute(
             "SELECT number, size, sha256, received_at FROM segments ORDER BY number"
-        ):
-            candidate = _segment(row)
-            if not _covered(ranges, candidate.number):
-                return candidate
-        return None
+        ).fetchall()
+        victim = self._coverage.first_uncovered(row[0] for row in rows)
+        if victim is None:
+            return None
+        for row in rows:
+            if row[0] == victim:
+                return _segment(row)
+        return None  # pragma: no cover - victim came from these rows
 
     # --------------------------------------------------------------- retrieval
 
